@@ -2,24 +2,21 @@ import { useEffect, useState, useCallback } from 'react';
 import socketService from '../services/socketService';
 
 export const useSocket = (autoConnect = true) => {
-  const [isConnected, setIsConnected] = useState(false);
+  const [isConnected, setIsConnected] = useState(() => socketService.isSocketConnected());
   const [connectionError, setConnectionError] = useState(null);
-  const [reconnectAttempts, setReconnectAttempts] = useState(0);
+  const [reconnectAttempts, setReconnectAttempts] = useState(() => socketService.reconnectAttempts);
 
-  // Connect to socket
   const connect = useCallback(async (token = null) => {
     try {
       setConnectionError(null);
       await socketService.connect(token);
       setIsConnected(true);
     } catch (error) {
-      console.error('Failed to connect to socket:', error);
       setConnectionError(error.message);
       setIsConnected(false);
     }
   }, []);
 
-  // Disconnect from socket
   const disconnect = useCallback(() => {
     socketService.disconnect();
     setIsConnected(false);
@@ -27,20 +24,7 @@ export const useSocket = (autoConnect = true) => {
     setReconnectAttempts(0);
   }, []);
 
-  // Update connection status
-  const updateConnectionStatus = useCallback(() => {
-    const status = socketService.getConnectionStatus();
-    setIsConnected(status.isConnected);
-    setReconnectAttempts(status.reconnectAttempts);
-  }, []);
-
   useEffect(() => {
-    // Auto-connect if enabled
-    if (autoConnect && !isConnected) {
-      connect();
-    }
-
-    // Set up connection status listeners
     const handleConnect = () => {
       setIsConnected(true);
       setConnectionError(null);
@@ -54,21 +38,24 @@ export const useSocket = (autoConnect = true) => {
     const handleConnectError = (error) => {
       setConnectionError(error.message);
       setIsConnected(false);
-      updateConnectionStatus();
+      setReconnectAttempts(socketService.getConnectionStatus().reconnectAttempts);
     };
 
-    // Add socket event listeners
+    // Register listeners first (socketService queues them until socket is created)
     socketService.on('connect', handleConnect);
     socketService.on('disconnect', handleDisconnect);
     socketService.on('connect_error', handleConnectError);
 
-    // Cleanup on unmount
+    if (autoConnect && !socketService.isSocketConnected() && localStorage.getItem('token')) {
+      connect();
+    }
+
     return () => {
       socketService.off('connect', handleConnect);
       socketService.off('disconnect', handleDisconnect);
       socketService.off('connect_error', handleConnectError);
     };
-  }, [autoConnect, connect, updateConnectionStatus, isConnected]);
+  }, [autoConnect, connect]);
 
   return {
     isConnected,

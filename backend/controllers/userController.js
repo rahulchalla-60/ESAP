@@ -8,9 +8,10 @@ import config from "../config/environment.js";
 // @access  Public
 export const registerUser = asyncHandler(async (req, res) => {
   const { name, contact, password, role, photo } = req.body;
+  const normalizedContact = typeof contact === 'string' ? contact.trim().toLowerCase() : '';
 
   // Validate required fields
-  if (!name || !contact || !password) {
+  if (!name || !normalizedContact || !password) {
     return res.status(400).json({ 
       success: false,
       message: "Name, contact, and password are required" 
@@ -34,7 +35,7 @@ export const registerUser = asyncHandler(async (req, res) => {
   }
 
   // Check if user already exists
-  const userExists = await User.findOne({ contact });
+  const userExists = await User.findOne({ contact: normalizedContact });
   if (userExists) {
     return res.status(400).json({ 
       success: false,
@@ -53,33 +54,31 @@ export const registerUser = asyncHandler(async (req, res) => {
       });
     }
 
-    try {
-      const buffer = Buffer.from(photo.data, 'base64');
-      
-      // Check file size
-      if (buffer.length > config.maxFileSize) {
-        return res.status(400).json({ 
-          success: false,
-          message: `Image size too large. Maximum size: ${Math.floor(config.maxFileSize / (1024 * 1024))}MB` 
-        });
-      }
-
-      photoField = {
-        data: buffer,
-        contentType: photo.contentType,
-      };
-    } catch (error) {
+    if (typeof photo.data !== 'string' || !/^[A-Za-z0-9+/]*={0,2}$/.test(photo.data)) {
       return res.status(400).json({ 
         success: false,
         message: "Invalid base64 image data" 
       });
     }
+
+    const buffer = Buffer.from(photo.data, 'base64');
+    if (buffer.length > config.maxFileSize) {
+      return res.status(400).json({ 
+        success: false,
+        message: `Image size too large. Maximum size: ${Math.floor(config.maxFileSize / (1024 * 1024))}MB` 
+      });
+    }
+
+    photoField = {
+      data: buffer,
+      contentType: photo.contentType,
+    };
   }
 
   // Create new user
   const user = await User.create({ 
     name: name.trim(), 
-    contact: contact.trim().toLowerCase(), 
+    contact: normalizedContact, 
     password, 
     role: role || 'getter', 
     photo: photoField 
@@ -94,7 +93,7 @@ export const registerUser = asyncHandler(async (req, res) => {
       contact: user.contact,
       role: user.role,
       hasPhoto: !!user.photo && !!user.photo.data,
-      token: generateToken(user._id),
+      token: generateToken(user._id, user.role),
     }
   });
 });
@@ -125,7 +124,7 @@ export const loginUser = asyncHandler(async (req, res) => {
         name: user.name,
         contact: user.contact,
         role: user.role,
-        token: generateToken(user._id),
+        token: generateToken(user._id, user.role),
       }
     });
   } else {

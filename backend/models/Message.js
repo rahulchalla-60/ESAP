@@ -195,13 +195,19 @@ messageSchema.statics.getUnreadMessages = function (conversationId, userId) {
     .sort({ timestamp: 1 });
 };
 
-// Static method to mark multiple messages as read
-messageSchema.statics.markMultipleAsRead = function (messageIds, userId) {
+// Static method to mark multiple messages as read within a conversation
+messageSchema.statics.markMultipleAsRead = function (messageIds, userId, conversationId) {
+  const query = {
+    _id: { $in: messageIds },
+    senderId: { $ne: userId },
+    "readBy.userId": { $ne: userId }
+  };
+  if (conversationId) {
+    query.conversationId = conversationId;
+  }
+
   return this.updateMany(
-    {
-      _id: { $in: messageIds },
-      "readBy.userId": { $ne: userId }
-    },
+    query,
     {
       $push: {
         readBy: {
@@ -245,27 +251,6 @@ messageSchema.statics.getConversationStats = function (conversationId) {
     }
   ]);
 };
-
-// Pre-save middleware to update conversation's last message
-messageSchema.post("save", async function (doc) {
-  try {
-    const Conversation = mongoose.model("Conversation");
-    await Conversation.findByIdAndUpdate(
-      doc.conversationId,
-      {
-        $set: {
-          "lastMessage.content": doc.content || `[${doc.messageType}]`,
-          "lastMessage.senderId": doc.senderId,
-          "lastMessage.timestamp": doc.timestamp,
-          "lastMessage.messageType": doc.messageType,
-          updatedAt: new Date()
-        }
-      }
-    );
-  } catch (error) {
-    console.error("Error updating conversation last message:", error);
-  }
-});
 
 const Message = mongoose.model("Message", messageSchema);
 export default Message;

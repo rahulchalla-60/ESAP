@@ -53,5 +53,3 @@ const ChatButton = ({
 };
 
 export default ChatButton;
-</text>
-</invoke>

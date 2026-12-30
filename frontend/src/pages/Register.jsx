@@ -1,9 +1,10 @@
 import React, { useState } from "react";
-import { Link } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 import { apiService, handleApiError } from "../config/api.js";
 import "./Register.css";
 
 const Register = () => {
+  const navigate = useNavigate();
   const [form, setForm] = useState({
     name: "",
     contact: "",
@@ -35,7 +36,8 @@ const Register = () => {
 
   const handleChange = async (e) => {
     if (e.target.name === "photo") {
-      const file = e.target.files[0];
+      const file = e.target.files?.[0];
+      if (!file) return;
       setPreview(URL.createObjectURL(file));
       const base64 = await toBase64(file);
       const [meta, data] = base64.split(",");
@@ -61,7 +63,8 @@ const Register = () => {
 
   const handleServiceChange = async (e) => {
     if (e.target.name === "media") {
-      const files = Array.from(e.target.files);
+      const files = Array.from(e.target.files || []);
+      if (files.length === 0) return;
       const newPreviews = [];
       const newMedia = [];
       
@@ -93,29 +96,33 @@ const Register = () => {
   const handleSubmit = async (e) => {
     e.preventDefault();
     setMessage("");
+    let userRegistered = false;
     
     try {
       // Register user first
       const userResponse = await apiService.user.register(form);
+      userRegistered = true;
+      const token = userResponse.data.data?.token || userResponse.data.token;
+      if (token) {
+        localStorage.setItem('token', token);
+      }
       
       // If provider and service form is filled, create service
       if (form.role === "provider" && showServiceForm && serviceForm.serviceName) {
-        // Store token temporarily for service creation
-        const token = userResponse.data.data?.token || userResponse.data.token;
-        localStorage.setItem('token', token);
-        
         await apiService.services.create(serviceForm);
         setMessage("Registration and service creation successful!");
+        navigate("/provider-dashboard");
       } else {
-        // Store token for regular users too
-        const token = userResponse.data.data?.token || userResponse.data.token;
-        if (token) {
-          localStorage.setItem('token', token);
-        }
         setMessage("Registration successful!");
+        navigate(form.role === "provider" ? "/provider-dashboard" : "/home");
       }
     } catch (err) {
-      setMessage(handleApiError(err));
+      const errorText = handleApiError(err);
+      setMessage(
+        userRegistered
+          ? `Account created, but service creation failed: ${errorText}`
+          : errorText
+      );
     }
   };
 

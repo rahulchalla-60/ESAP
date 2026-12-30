@@ -63,13 +63,14 @@ apiClient.interceptors.response.use(
           console.error('API Error:', data.message || 'Unknown error occurred');
       }
       
-      // Return a standardized error format
-      const errorMessage = data?.message || 'An unexpected error occurred';
-      return Promise.reject(new Error(errorMessage));
+      // Preserve axios error.response so callers (like handleApiError) can read validation errors
+      error.message = data?.message || 'An unexpected error occurred';
+      return Promise.reject(error);
     } else if (error.request) {
       // Network error
       console.error('Network error:', error.message);
-      return Promise.reject(new Error('Network error. Please check your connection.'));
+      error.message = 'Network error. Please check your connection.';
+      return Promise.reject(error);
     } else {
       // Something else happened
       console.error('Error:', error.message);
@@ -96,6 +97,18 @@ export const apiService = {
     create: (serviceData) => apiClient.post('/services', serviceData),
     update: (id, serviceData) => apiClient.put(`/services/${id}`, serviceData),
     delete: (id) => apiClient.delete(`/services/${id}`),
+  },
+
+  // Chat endpoints
+  chat: {
+    createOrGetConversation: (providerId, serviceId) =>
+      apiClient.post('/chat/conversations', { providerId, serviceId }),
+    getConversations: (params = {}) =>
+      apiClient.get('/chat/conversations', { params }),
+    getMessages: (conversationId, params = {}) =>
+      apiClient.get(`/chat/conversations/${conversationId}/messages`, { params }),
+    markAsRead: (conversationId, messageIds) =>
+      apiClient.put(`/chat/conversations/${conversationId}/read`, { messageIds }),
   },
 };
 

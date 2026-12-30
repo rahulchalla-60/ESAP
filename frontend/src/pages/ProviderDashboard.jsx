@@ -1,11 +1,19 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useCallback } from "react";
 import { useNavigate } from "react-router-dom";
 import { apiService, handleApiError } from "../config/api.js";
 import { useSocket } from "../hooks/useSocket";
-import chatService from "../services/chatService";
+import socketService from "../services/socketService";
 import ChatModal from "../components/ChatModal";
 import ConnectionStatus from "../components/ConnectionStatus";
 import "./ProviderDashboard.css";
+
+const getOtherParticipant = (conversation, currentUserId) => {
+  const entry = conversation?.participants?.find((p) => {
+    const id = p.userId?._id || p.userId;
+    return id !== currentUserId;
+  });
+  return entry?.userId && typeof entry.userId === 'object' ? entry.userId : null;
+};
 
 const ProviderDashboard = () => {
   const [user, setUser] = useState(null);
@@ -34,6 +42,37 @@ const ProviderDashboard = () => {
   });
 
   const [servicePreviews, setServicePreviews] = useState([]);
+  const [mediaChanged, setMediaChanged] = useState(false);
+
+  const loadUserProfile = useCallback(async () => {
+    try {
+      const response = await apiService.user.getProfile();
+      setUser(response.data);
+      
+      // If user is not a provider, redirect
+      if (response.data.role !== "provider") {
+        navigate("/home");
+      }
+    } catch (error) {
+      console.error("Error loading user profile:", error);
+      localStorage.removeItem("token");
+      navigate("/login");
+    }
+  }, [navigate]);
+
+  const loadServices = useCallback(async () => {
+    if (!user?._id) return;
+    try {
+      setLoading(true);
+      const response = await apiService.services.getAll({ provider: user._id, limit: 50 });
+      setServices(response.data.services || []);
+    } catch (error) {
+      console.error("Error loading services:", error);
+      setServices([]);
+    } finally {
+      setLoading(false);
+    }
+  }, [user]);
 
   // Check authentication and load data
   useEffect(() => {
@@ -44,50 +83,14 @@ const ProviderDashboard = () => {
     }
 
     loadUserProfile();
-  }, [navigate]);
+  }, [navigate, loadUserProfile]);
 
   // Reload services when user is loaded
   useEffect(() => {
     if (user && user.role === "provider") {
       loadServices();
     }
-  }, [user]);
-
-  const loadUserProfile = async () => {
-    try {
-      const response = await apiService.user.getProfile();
-      setUser(response.data);
-      
-      // If user is not a provider, redirect
-      if (response.data.role !== "provider") {
-        navigate("/home");
-        return;
-      }
-    } catch (error) {
-      console.error("Error loading user profile:", error);
-      localStorage.removeItem("token");
-      navigate("/login");
-    }
-  };
-
-  const loadServices = async () => {
-    try {
-      setLoading(true);
-      const response = await apiService.services.getAll();
-      
-      // Filter services to show only the provider's services
-      const userServices = response.data.services.filter(
-        service => service.provider._id === user._id
-      );
-      
-      setServices(userServices);
-    } catch (error) {
-      console.error("Error loading services:", error);
-      setServices([]);
-    } finally {
-      setLoading(false);
-    }
-  };
+  }, [user, loadServices]);
 
   // Convert file to base64
   const toBase64 = (file) =>
@@ -100,7 +103,8 @@ const ProviderDashboard = () => {
 
   const handleServiceChange = async (e) => {
     if (e.target.name === "media") {
-      const files = Array.from(e.target.files);
+      const files = Array.from(e.target.files || []);
+      if (files.length === 0) return;
       const newPreviews = [];
       const newMedia = [];
       
@@ -117,6 +121,7 @@ const ProviderDashboard = () => {
       }
       
       setServicePreviews(newPreviews);
+      setMediaChanged(true);
       setServiceForm((prev) => ({
         ...prev,
         media: newMedia,
@@ -147,11 +152,12 @@ const ProviderDashboard = () => {
 
   const handleEditService = (service) => {
     setEditingService(service);
+    setMediaChanged(false);
     setServiceForm({
       serviceName: service.serviceName,
-      description: service.description,
+      description: service.description || "",
       price: service.price.toString(),
-      media: service.media || [],
+      media: [],
     });
     setServicePreviews(service.media?.map(item => 
       `data:${item.contentType};base64,${item.data}`
@@ -164,7 +170,14 @@ const ProviderDashboard = () => {
     setMessage("");
     
     try {
-      await apiService.services.update(editingService._id, serviceForm);
+      // Omit media when unchanged so existing images are preserved on the server
+      const payload = {
+        serviceName: serviceForm.serviceName,
+        description: serviceForm.description,
+        price: serviceForm.price,
+        ...(mediaChanged && { media: serviceForm.media }),
+      };
+      await apiService.services.update(editingService._id, payload);
       
       setMessage("Service updated successfully!");
       setShowCreateForm(false);
@@ -199,37 +212,30 @@ const ProviderDashboard = () => {
       media: [],
     });
     setServicePreviews([]);
+    setMediaChanged(false);
   };
 
   const handleLogout = () => {
+    apiService.user.logout().catch(() => {});
+    socketService.disconnect();
     localStorage.removeItem("token");
     navigate("/login");
   };
 
   // Chat functions
-  const loadConversations = async () => {
-    if (!user || !isConnected) return;
+  const loadConversations = useCallback(async () => {
+    if (!user?._id) return;
 
     setChatLoading(true);
     try {
-      const response = await fetch(`http://localhost:5000/api/chat/conversations/provider/${user._id}`, {
-        headers: {
-          'Authorization': `Bearer ${localStorage.getItem('token')}`
-        }
-      });
-
-      if (response.ok) {
-        const data = await response.json();
-        setConversations(data.conversations || []);
-      } else {
-        console.error('Failed to load conversations');
-      }
+      const response = await apiService.chat.getConversations();
+      setConversations(response.data?.data?.conversations || []);
     } catch (error) {
       console.error('Error loading conversations:', error);
     } finally {
       setChatLoading(false);
     }
-  };
+  }, [user]);
 
   const handleConversationClick = (conversation) => {
     setSelectedConversation(conversation);
@@ -256,16 +262,17 @@ const ProviderDashboard = () => {
   };
 
   const getUnreadCount = (conversation) => {
+    if (typeof conversation.unreadCount === 'number') return conversation.unreadCount;
     if (!conversation.unreadCounts || !user) return 0;
     return conversation.unreadCounts[user._id] || 0;
   };
 
-  // Load conversations when user is loaded and socket is connected
+  // Load conversations when viewing the chat tab
   useEffect(() => {
-    if (user && user.role === "provider" && isConnected && activeTab === 'chat') {
+    if (user && user.role === "provider" && activeTab === 'chat') {
       loadConversations();
     }
-  }, [user, isConnected, activeTab]);
+  }, [user, activeTab, loadConversations]);
 
   const formatPrice = (price) => {
     return `$${price}`;
@@ -491,7 +498,7 @@ const ProviderDashboard = () => {
           ) : (
             <div className="conversations-list">
               {conversations.map((conversation) => {
-                const otherParticipant = conversation.participants.find(p => p.userId !== user._id);
+                const otherParticipant = getOtherParticipant(conversation, user._id);
                 const unreadCount = getUnreadCount(conversation);
                 
                 return (
@@ -536,15 +543,18 @@ const ProviderDashboard = () => {
       )}
 
       {/* Chat Modal */}
-      {isChatModalOpen && selectedConversation && (
-        <ChatModal
-          isOpen={isChatModalOpen}
-          onClose={handleCloseChatModal}
-          providerId={selectedConversation.participants.find(p => p.userId !== user._id)?.userId}
-          providerName={selectedConversation.participants.find(p => p.userId !== user._id)?.name || 'User'}
-          serviceId={selectedConversation.serviceId}
-        />
-      )}
+      {isChatModalOpen && selectedConversation && (() => {
+        const otherParticipant = getOtherParticipant(selectedConversation, user._id);
+        return (
+          <ChatModal
+            isOpen={isChatModalOpen}
+            onClose={handleCloseChatModal}
+            providerId={otherParticipant?._id}
+            providerName={otherParticipant?.name || 'User'}
+            serviceId={selectedConversation.serviceId?._id || selectedConversation.serviceId}
+          />
+        );
+      })()}
     </div>
   );
 };

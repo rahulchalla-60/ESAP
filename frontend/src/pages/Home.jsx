@@ -1,7 +1,8 @@
 import React, { useState, useEffect } from "react";
 import { useNavigate } from "react-router-dom";
-import { apiService, handleApiError } from "../config/api.js";
+import { apiService } from "../config/api.js";
 import { ServiceDetailModal } from "../components";
+import socketService from "../services/socketService";
 import "./Home.css";
 
 const Home = () => {
@@ -75,6 +76,8 @@ const Home = () => {
   };
 
   const handleLogout = () => {
+    apiService.user.logout().catch(() => {});
+    socketService.disconnect();
     localStorage.removeItem("token");
     navigate("/login");
   };

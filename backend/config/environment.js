@@ -17,12 +17,20 @@ const validateEnvironment = () => {
   
   // Validate JWT_SECRET strength
   if (process.env.JWT_SECRET.length < 32) {
+    if (process.env.NODE_ENV === 'production') {
+      throw new Error('JWT_SECRET must be at least 32 characters long in production');
+    }
     console.warn('Warning: JWT_SECRET should be at least 32 characters long for security');
   }
 };
 
 // Validate environment on module load
 validateEnvironment();
+
+const rawCorsOrigin = process.env.CORS_ORIGIN || 'http://localhost:5173';
+const corsOrigin = rawCorsOrigin.includes(',')
+  ? rawCorsOrigin.split(',').map((origin) => origin.trim()).filter(Boolean)
+  : rawCorsOrigin;
 
 /**
  * Application configuration object
@@ -40,13 +48,13 @@ export const config = {
   jwtExpiresIn: process.env.JWT_EXPIRES_IN || '30d',
   
   // CORS configuration
-  corsOrigin: process.env.CORS_ORIGIN || 'http://localhost:5173',
+  corsOrigin,
   
   // Security configuration
   bcryptRounds: parseInt(process.env.BCRYPT_ROUNDS) || 10,
   
-  // File upload configuration
-  maxFileSize: parseInt(process.env.MAX_FILE_SIZE) || 50 * 1024 * 1024, // 50MB default
+  // File upload configuration (default 5MB to stay safely under MongoDB's 16MB document limit)
+  maxFileSize: parseInt(process.env.MAX_FILE_SIZE) || 5 * 1024 * 1024,
   allowedImageTypes: ['image/jpeg', 'image/jpg', 'image/png', 'image/gif', 'image/webp'],
 };
 

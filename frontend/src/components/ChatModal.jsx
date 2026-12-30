@@ -2,7 +2,8 @@ import React, { useState, useEffect, useRef } from 'react';
 import './ChatModal.css';
 import { useChat } from '../hooks/useChat';
 import ConnectionStatus from './ConnectionStatus';
-import { useSocket } from '../hooks/useSocket';
+
+const getSenderId = (message) => message?.senderId?._id || message?.senderId;
 
 const ChatModal = ({ 
   isOpen, 
@@ -17,23 +18,20 @@ const ChatModal = ({
   const inputRef = useRef(null);
   const typingTimeoutRef = useRef(null);
 
-  // Use real chat functionality
   const {
-    conversation,
     messages,
     isLoading,
     error,
-    isTyping: userIsTyping,
     typingUsers,
     isConnected,
+    connectionError,
+    reconnectAttempts,
+    currentUserId,
     sendMessage,
     sendTyping,
     markAsRead,
     isProviderOnline
-  } = useChat(providerId, serviceId);
-
-  // Get socket connection status
-  const { connectionError, reconnectAttempts } = useSocket(false);
+  } = useChat(providerId, serviceId, isOpen);
 
   // Handle modal open/close effects
   useEffect(() => {
@@ -71,10 +69,25 @@ const ChatModal = ({
     };
   }, [isOpen, onClose]);
 
-  // Auto-scroll to bottom when new messages arrive
+  // Auto-scroll to bottom and mark incoming unread messages as read while modal is open
   useEffect(() => {
     scrollToBottom();
-  }, [messages]);
+    if (!isOpen || !currentUserId) return;
+    const unreadIds = messages
+      .filter((msg) => getSenderId(msg) !== currentUserId && msg.status !== 'read' && msg._id)
+      .map((msg) => msg._id);
+    if (unreadIds.length > 0) {
+      markAsRead(unreadIds);
+    }
+  }, [isOpen, messages, currentUserId, markAsRead]);
+
+  useEffect(() => {
+    return () => {
+      if (typingTimeoutRef.current) {
+        clearTimeout(typingTimeoutRef.current);
+      }
+    };
+  }, []);
 
   const scrollToBottom = () => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -173,6 +186,11 @@ const ChatModal = ({
 
         {/* Messages Area */}
         <div className="chat-messages-container">
+          {error && (
+            <div className="chat-error" role="alert">
+              {error}
+            </div>
+          )}
           {isLoading ? (
             <div className="chat-loading">
               <div className="loading-spinner"></div>
@@ -190,16 +208,18 @@ const ChatModal = ({
             </div>
           ) : (
             <div className="messages-list">
-              {messages.map((message) => (
+              {messages.map((message, index) => {
+                const isSent = getSenderId(message) === currentUserId;
+                return (
                 <div 
-                  key={message.id} 
-                  className={`message ${message.senderId === 'current-user' ? 'sent' : 'received'}`}
+                  key={message._id || message.id || index} 
+                  className={`message ${isSent ? 'sent' : 'received'}`}
                 >
                   <div className="message-content">
                     <p>{message.content}</p>
                     <div className="message-meta">
                       <span className="message-time">{formatTime(message.timestamp)}</span>
-                      {message.senderId === 'current-user' && (
+                      {isSent && (
                         <div className={`message-status ${message.status}`}>
                           {message.status === 'sent' && (
                             <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
@@ -223,7 +243,8 @@ const ChatModal = ({
                     </div>
                   </div>
                 </div>
-              ))}
+                );
+              })}
               {typingUsers.length > 0 && (
                 <div className="typing-indicator">
                   <div className="typing-dots">

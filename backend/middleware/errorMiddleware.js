@@ -61,8 +61,8 @@ export const errorHandler = (err, req, res, next) => {
     error = { message, statusCode: 401 };
   }
 
-  // Default error response
-  const statusCode = error.statusCode || err.statusCode || 500;
+  // Default error response (preserve res.statusCode set by middleware like notFound)
+  const statusCode = error.statusCode || err.statusCode || (res.statusCode >= 400 ? res.statusCode : 500);
   const message = error.message || 'Server Error';
 
   res.status(statusCode).json({

@@ -47,8 +47,7 @@ const userSessionSchema = new mongoose.Schema({
   }
 });
 
-// Create indexes for better query performance
-userSessionSchema.index({ userId: 1 }, { unique: true });
+// Create indexes for better query performance (userId unique index is defined on the field)
 userSessionSchema.index({ isOnline: 1 });
 userSessionSchema.index({ lastSeen: -1 });
 userSessionSchema.index({ socketId: 1 });

@@ -21,6 +21,13 @@ export const createOrGetConversation = asyncHandler(async (req, res) => {
     });
   }
 
+  if (!mongoose.Types.ObjectId.isValid(serviceId) || !mongoose.Types.ObjectId.isValid(providerId)) {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid Service ID or Provider ID"
+    });
+  }
+
   // Validate that the service exists and belongs to the provider
   const service = await Service.findById(serviceId).populate('provider');
   if (!service) {
@@ -30,7 +37,10 @@ export const createOrGetConversation = asyncHandler(async (req, res) => {
     });
   }
 
-  if (service.provider._id.toString() !== providerId.toString()) {
+  // Allow either the customer starting a chat with the service provider,
+  // or the service provider reopening a chat with a customer.
+  const isProviderCaller = userId.toString() === service.provider._id.toString();
+  if (!isProviderCaller && service.provider._id.toString() !== providerId.toString()) {
     return res.status(400).json({
       success: false,
       message: "Service does not belong to the specified provider"
@@ -45,21 +55,24 @@ export const createOrGetConversation = asyncHandler(async (req, res) => {
     });
   }
 
-  // Check if conversation already exists
-  let conversation = await Conversation.findByUserAndService(userId, serviceId);
+  // Check if conversation already exists (including soft-deleted ones so we can reactivate)
+  let conversation = await Conversation.findByUserAndService(userId, serviceId, providerId, true);
 
-  if (!conversation) {
+  if (conversation && !conversation.isActive) {
+    conversation.isActive = true;
+    await conversation.save();
+  } else if (!conversation) {
     // Create new conversation
     conversation = new Conversation({
       serviceId,
       participants: [
         {
           userId: userId,
-          role: req.user.role === 'provider' ? 'provider' : 'user'
+          role: isProviderCaller ? 'provider' : 'user'
         },
         {
           userId: providerId,
-          role: 'provider'
+          role: isProviderCaller ? 'user' : 'provider'
         }
       ]
     });
@@ -86,8 +99,8 @@ export const createOrGetConversation = asyncHandler(async (req, res) => {
 // @access  Private
 export const getUserConversations = asyncHandler(async (req, res) => {
   const userId = req.user._id;
-  const page = parseInt(req.query.page) || 1;
-  const limit = parseInt(req.query.limit) || 20;
+  const page = Math.max(1, parseInt(req.query.page) || 1);
+  const limit = Math.min(50, Math.max(1, parseInt(req.query.limit) || 20));
 
   const conversations = await Conversation.getUserConversations(userId, page, limit);
 
@@ -160,7 +173,7 @@ export const getConversation = asyncHandler(async (req, res) => {
     .map(msg => msg._id);
 
   if (unreadMessageIds.length > 0) {
-    await Message.markMultipleAsRead(unreadMessageIds, userId);
+    await Message.markMultipleAsRead(unreadMessageIds, userId, conversationId);
     // Update conversation unread count
     conversation.markAsRead(userId);
     await conversation.save();
@@ -246,10 +259,31 @@ export const sendMessage = asyncHandler(async (req, res) => {
   }
 
   // Validate message content
-  if (!content || content.trim().length === 0) {
+  if (!content || typeof content !== 'string' || content.trim().length === 0) {
     return res.status(400).json({
       success: false,
       message: "Message content is required"
+    });
+  }
+
+  if (content.trim().length > 1000) {
+    return res.status(400).json({
+      success: false,
+      message: "Message content cannot exceed 1000 characters"
+    });
+  }
+
+  if (!['text', 'image', 'file'].includes(messageType)) {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid message type"
+    });
+  }
+
+  if (replyTo && !mongoose.Types.ObjectId.isValid(replyTo)) {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid replyTo message ID"
     });
   }
 
@@ -330,15 +364,18 @@ export const markMessagesAsRead = asyncHandler(async (req, res) => {
     });
   }
 
-  // Mark messages as read
-  if (messageIds && messageIds.length > 0) {
-    await Message.markMultipleAsRead(messageIds, userId);
+  // Mark messages as read (scoped to this conversation)
+  if (Array.isArray(messageIds) && messageIds.length > 0) {
+    const validIds = messageIds.filter((id) => mongoose.Types.ObjectId.isValid(id));
+    if (validIds.length > 0) {
+      await Message.markMultipleAsRead(validIds, userId, conversationId);
+    }
   } else {
     // Mark all unread messages in conversation as read
     const unreadMessages = await Message.getUnreadMessages(conversationId, userId);
     const unreadMessageIds = unreadMessages.map(msg => msg._id);
     if (unreadMessageIds.length > 0) {
-      await Message.markMultipleAsRead(unreadMessageIds, userId);
+      await Message.markMultipleAsRead(unreadMessageIds, userId, conversationId);
     }
   }
 

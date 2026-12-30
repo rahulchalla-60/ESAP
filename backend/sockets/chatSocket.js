@@ -1,11 +1,37 @@
 import jwt from 'jsonwebtoken';
+import mongoose from 'mongoose';
 import config from '../config/environment.js';
 import UserSession from '../models/UserSession.js';
 import Conversation from '../models/Conversation.js';
 import Message from '../models/Message.js';
 
-// In-memory store for active connections
+// In-memory store for active socket IDs per user (supports multiple tabs)
+// ponytail: single-instance Map; replace with Redis adapter when scaling horizontally.
 const activeConnections = new Map();
+
+const VALID_MESSAGE_TYPES = ['text', 'image', 'file'];
+
+const addConnection = (userId, socketId) => {
+  const key = userId.toString();
+  const isFirstSocket = !activeConnections.has(key);
+  if (isFirstSocket) {
+    activeConnections.set(key, new Set());
+  }
+  activeConnections.get(key).add(socketId);
+  return isFirstSocket;
+};
+
+const removeConnection = (userId, socketId) => {
+  const key = userId.toString();
+  const sockets = activeConnections.get(key);
+  if (!sockets) return true;
+  sockets.delete(socketId);
+  if (sockets.size === 0) {
+    activeConnections.delete(key);
+    return true;
+  }
+  return false;
+};
 
 // Socket.IO authentication middleware
 const authenticateSocket = (socket, next) => {
@@ -32,14 +58,8 @@ export const setupSocketHandlers = (io) => {
   io.use(authenticateSocket);
 
   io.on('connection', async (socket) => {
-    console.log(`User ${socket.userId} connected with socket ${socket.id}`);
-    
-    // Store active connection
-    activeConnections.set(socket.userId, {
-      socketId: socket.id,
-      socket: socket,
-      connectedAt: new Date()
-    });
+    const typingTimeouts = new Map();
+    const becameOnline = addConnection(socket.userId, socket.id);
 
     // Update user session in database
     try {
@@ -57,19 +77,20 @@ export const setupSocketHandlers = (io) => {
       if (session && session.activeConversations.length > 0) {
         session.activeConversations.forEach(conv => {
           socket.join(`conversation_${conv.conversationId}`);
-          console.log(`Auto-joined user ${socket.userId} to conversation ${conv.conversationId}`);
         });
       }
     } catch (error) {
       console.error('Error auto-joining conversations:', error);
     }
 
-    // Broadcast online status to relevant users
-    socket.broadcast.emit('user_online', {
-      userId: socket.userId,
-      isOnline: true,
-      timestamp: new Date()
-    });
+    // Broadcast online status only on offline -> online transition
+    if (becameOnline) {
+      socket.broadcast.emit('user_online', {
+        userId: socket.userId,
+        isOnline: true,
+        timestamp: new Date()
+      });
+    }
 
     // Send connection confirmation to user
     socket.emit('connected', {
@@ -81,7 +102,11 @@ export const setupSocketHandlers = (io) => {
     // Handle joining conversation rooms
     socket.on('join_conversation', async (data) => {
       try {
-        const { conversationId } = data;
+        const { conversationId } = data || {};
+        if (!mongoose.Types.ObjectId.isValid(conversationId)) {
+          socket.emit('error', { message: 'Invalid conversation ID' });
+          return;
+        }
         
         // Validate conversation exists and user is participant
         const conversation = await Conversation.findById(conversationId);
@@ -168,35 +193,41 @@ export const setupSocketHandlers = (io) => {
       }
     });
 
-    // Handle sending messages
-    socket.on('send_message', async (data) => {
+    // Handle sending messages (supports both ack callback and message_sent/message_error events)
+    socket.on('send_message', async (data, callback) => {
+      const respond = (payload) => {
+        if (typeof callback === 'function') callback(payload);
+      };
+      const { conversationId, content, messageType = 'text', tempId, replyTo } = data || {};
+
       try {
-        const { conversationId, content, messageType = 'text', tempId, replyTo } = data;
-        
-        // Validate input
-        if (!conversationId || !content || content.trim().length === 0) {
-          socket.emit('message_error', {
-            tempId,
-            error: 'Invalid message data'
-          });
+        if (
+          !mongoose.Types.ObjectId.isValid(conversationId) ||
+          typeof content !== 'string' ||
+          content.trim().length === 0 ||
+          content.trim().length > 1000 ||
+          !VALID_MESSAGE_TYPES.includes(messageType) ||
+          (replyTo && !mongoose.Types.ObjectId.isValid(replyTo))
+        ) {
+          const error = 'Invalid message data';
+          socket.emit('message_error', { tempId, error });
+          respond({ success: false, error });
           return;
         }
         
         // Validate conversation exists and user is participant
         const conversation = await Conversation.findById(conversationId);
         if (!conversation) {
-          socket.emit('message_error', {
-            tempId,
-            error: 'Conversation not found'
-          });
+          const error = 'Conversation not found';
+          socket.emit('message_error', { tempId, error });
+          respond({ success: false, error });
           return;
         }
         
         if (!conversation.isParticipant(socket.userId)) {
-          socket.emit('message_error', {
-            tempId,
-            error: 'Access denied to conversation'
-          });
+          const error = 'Access denied to conversation';
+          socket.emit('message_error', { tempId, error });
+          respond({ success: false, error });
           return;
         }
         
@@ -208,10 +239,19 @@ export const setupSocketHandlers = (io) => {
           messageType,
           replyTo: replyTo || undefined
         });
+
+        // Mark delivered before the single save when another participant is online
+        const onlineParticipants = conversation.participants
+          .filter((p) => p.userId.toString() !== socket.userId.toString() && activeConnections.has(p.userId.toString()))
+          .map((p) => p.userId);
+
+        if (onlineParticipants.length > 0) {
+          message.status = 'delivered';
+        }
         
         await message.save();
         
-        // Update conversation's last message
+        // Update conversation's last message and unread counts
         conversation.updateLastMessage(content.trim(), socket.userId, messageType);
         await conversation.save();
         
@@ -221,60 +261,44 @@ export const setupSocketHandlers = (io) => {
           await message.populate('replyTo', 'content senderId timestamp');
         }
         
+        const messageObj = message.toObject();
+        const timestamp = new Date();
+
         // Broadcast message to conversation participants (excluding sender)
         socket.to(`conversation_${conversationId}`).emit('new_message', {
-          message: message.toObject(),
+          message: messageObj,
           conversationId,
-          timestamp: new Date()
+          timestamp
         });
         
-        // Send confirmation back to sender with real message data
+        // Send confirmation back to sender
         socket.emit('message_sent', {
           tempId,
-          message: message.toObject(),
-          timestamp: new Date()
+          message: messageObj,
+          timestamp
         });
-        
-        // Update message status to delivered for online participants
-        const onlineParticipants = [];
-        for (const participant of conversation.participants) {
-          if (participant.userId.toString() !== socket.userId.toString()) {
-            const isOnline = activeConnections.has(participant.userId.toString());
-            if (isOnline) {
-              onlineParticipants.push(participant.userId);
-            }
-          }
-        }
+        respond({ success: true, message: messageObj });
         
         if (onlineParticipants.length > 0) {
-          message.status = 'delivered';
-          await message.save();
-          
-          // Notify sender that message was delivered
           socket.emit('message_delivered', {
             messageId: message._id,
             deliveredTo: onlineParticipants,
-            timestamp: new Date()
+            timestamp
           });
         }
-        
-        console.log(`Message sent in conversation ${conversationId} by user ${socket.userId}`);
       } catch (error) {
         console.error('Error sending message:', error);
-        socket.emit('message_error', {
-          tempId: data.tempId,
-          error: 'Failed to send message'
-        });
+        const errMsg = 'Failed to send message';
+        socket.emit('message_error', { tempId, error: errMsg });
+        respond({ success: false, error: errMsg });
       }
     });
-
-    // Store typing timeouts for automatic cleanup
-    const typingTimeouts = new Map();
     
     // Handle typing indicators
     socket.on('typing_start', async (data) => {
       try {
-        const { conversationId } = data;
+        const { conversationId } = data || {};
+        if (!mongoose.Types.ObjectId.isValid(conversationId)) return;
         
         // Validate conversation exists and user is participant
         const conversation = await Conversation.findById(conversationId);
@@ -317,7 +341,8 @@ export const setupSocketHandlers = (io) => {
 
     socket.on('typing_stop', async (data) => {
       try {
-        const { conversationId } = data;
+        const { conversationId } = data || {};
+        if (!mongoose.Types.ObjectId.isValid(conversationId)) return;
         
         // Validate conversation exists and user is participant
         const conversation = await Conversation.findById(conversationId);
@@ -349,7 +374,11 @@ export const setupSocketHandlers = (io) => {
     // Handle message read status
     socket.on('mark_messages_read', async (data) => {
       try {
-        const { conversationId, messageIds } = data;
+        const { conversationId, messageIds } = data || {};
+        if (!mongoose.Types.ObjectId.isValid(conversationId)) {
+          socket.emit('error', { message: 'Invalid conversation ID' });
+          return;
+        }
         
         // Validate conversation exists and user is participant
         const conversation = await Conversation.findById(conversationId);
@@ -363,15 +392,18 @@ export const setupSocketHandlers = (io) => {
           return;
         }
         
-        // Update message read status in database
-        if (messageIds && messageIds.length > 0) {
-          await Message.markMultipleAsRead(messageIds, socket.userId);
+        // Update message read status in database (scoped to this conversation)
+        let markedIds = [];
+        if (Array.isArray(messageIds) && messageIds.length > 0) {
+          markedIds = messageIds.filter((id) => mongoose.Types.ObjectId.isValid(id));
+          if (markedIds.length > 0) {
+            await Message.markMultipleAsRead(markedIds, socket.userId, conversationId);
+          }
         } else {
-          // Mark all unread messages in conversation as read
           const unreadMessages = await Message.getUnreadMessages(conversationId, socket.userId);
-          const unreadMessageIds = unreadMessages.map(msg => msg._id);
-          if (unreadMessageIds.length > 0) {
-            await Message.markMultipleAsRead(unreadMessageIds, socket.userId);
+          markedIds = unreadMessages.map(msg => msg._id);
+          if (markedIds.length > 0) {
+            await Message.markMultipleAsRead(markedIds, socket.userId, conversationId);
           }
         }
         
@@ -382,7 +414,7 @@ export const setupSocketHandlers = (io) => {
         // Notify other participants that messages were read
         socket.to(`conversation_${conversationId}`).emit('messages_read', {
           userId: socket.userId,
-          messageIds: messageIds || [],
+          messageIds: markedIds,
           conversationId,
           readAt: new Date()
         });
@@ -390,11 +422,9 @@ export const setupSocketHandlers = (io) => {
         // Send confirmation to user
         socket.emit('messages_marked_read', {
           conversationId,
-          messageIds: messageIds || [],
+          messageIds: markedIds,
           timestamp: new Date()
         });
-        
-        console.log(`Messages marked as read in conversation ${conversationId} by user ${socket.userId}`);
       } catch (error) {
         console.error('Error marking messages as read:', error);
         socket.emit('error', { message: 'Failed to mark messages as read' });
@@ -404,10 +434,15 @@ export const setupSocketHandlers = (io) => {
     // Handle getting online status for specific users
     socket.on('get_user_status', async (data) => {
       try {
-        const { userIds } = data;
+        const { userIds } = data || {};
+        if (!Array.isArray(userIds)) {
+          socket.emit('error', { message: 'userIds must be an array' });
+          return;
+        }
         const statusList = [];
         
         for (const userId of userIds) {
+          if (!mongoose.Types.ObjectId.isValid(userId)) continue;
           const session = await UserSession.findOne({ userId });
           statusList.push({
             userId,
@@ -430,7 +465,11 @@ export const setupSocketHandlers = (io) => {
     // Handle getting conversation participants status
     socket.on('get_conversation_participants_status', async (data) => {
       try {
-        const { conversationId } = data;
+        const { conversationId } = data || {};
+        if (!mongoose.Types.ObjectId.isValid(conversationId)) {
+          socket.emit('error', { message: 'Invalid conversation ID' });
+          return;
+        }
         
         // Validate conversation exists and user is participant
         const conversation = await Conversation.findById(conversationId)
@@ -468,35 +507,40 @@ export const setupSocketHandlers = (io) => {
     });
 
     // Handle disconnection
-    socket.on('disconnect', async (reason) => {
-      console.log(`User ${socket.userId} disconnected: ${reason}`);
-      
-      // Clear all typing timeouts for this user
-      const typingTimeouts = socket.typingTimeouts || new Map();
+    socket.on('disconnect', async () => {
+      // Clear all typing timeouts for this socket
       for (const [key, timeout] of typingTimeouts.entries()) {
-        if (key.startsWith(`${socket.userId}_`)) {
-          clearTimeout(timeout);
-          typingTimeouts.delete(key);
-          
-          // Send stop typing to relevant conversations
-          const conversationId = key.split('_')[1];
-          socket.to(`conversation_${conversationId}`).emit('user_typing', {
-            userId: socket.userId,
-            conversationId,
-            isTyping: false,
-            timestamp: new Date()
-          });
-        }
+        clearTimeout(timeout);
+        typingTimeouts.delete(key);
+
+        const conversationId = key.split('_')[1];
+        socket.to(`conversation_${conversationId}`).emit('user_typing', {
+          userId: socket.userId,
+          conversationId,
+          isTyping: false,
+          timestamp: new Date()
+        });
       }
       
-      // Remove from active connections
-      activeConnections.delete(socket.userId);
+      // Only mark offline once the user's last active tab disconnects
+      const isNowOffline = removeConnection(socket.userId, socket.id);
+      if (!isNowOffline) return;
       
-      // Update user session to offline in database
+      // Update user session to offline in database (match by userId so multi-tab disconnects stay accurate)
       try {
-        const session = await UserSession.setOfflineBySocketId(socket.id);
+        const session = await UserSession.findOneAndUpdate(
+          { userId: socket.userId },
+          {
+            $set: {
+              isOnline: false,
+              socketId: null,
+              lastSeen: new Date(),
+              activeConversations: []
+            }
+          },
+          { new: true }
+        );
         if (session) {
-          // Broadcast offline status
           socket.broadcast.emit('user_offline', {
             userId: socket.userId,
             isOnline: false,

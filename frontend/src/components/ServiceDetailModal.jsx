@@ -247,8 +247,7 @@ const ServiceDetailModal = ({ service, isOpen, onClose }) => {
             ? `data:${service.provider.photo.contentType};base64,${service.provider.photo.data}`
             : null
         }
-        isOnline={false} // TODO: This will be dynamic when online status is implemented
-        lastSeen={null} // TODO: This will be dynamic when last seen tracking is implemented
+        serviceId={service._id}
       />
     </div>
   );

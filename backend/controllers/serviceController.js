@@ -1,6 +1,68 @@
+import mongoose from "mongoose";
 import Service from "../models/Service.js";
+import Conversation from "../models/Conversation.js";
+import Message from "../models/Message.js";
 import { asyncHandler } from "../middleware/errorMiddleware.js";
 import config from "../config/environment.js";
+
+const BASE64_REGEX = /^[A-Za-z0-9+/]*={0,2}$/;
+
+const escapeRegex = (str) => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+const formatService = (service) => {
+  const obj = service.toObject ? service.toObject() : { ...service };
+
+  if (Array.isArray(obj.media)) {
+    obj.media = obj.media.map((item) => ({
+      ...item,
+      data: Buffer.isBuffer(item.data) ? item.data.toString('base64') : item.data,
+    }));
+  }
+
+  if (obj.provider && obj.provider.photo && Buffer.isBuffer(obj.provider.photo.data)) {
+    obj.provider = {
+      ...obj.provider,
+      photo: {
+        contentType: obj.provider.photo.contentType,
+        data: obj.provider.photo.data.toString('base64'),
+      },
+    };
+  }
+
+  return obj;
+};
+
+const parseMediaArray = (media) => {
+  const mediaArray = [];
+  if (!Array.isArray(media)) return { mediaArray };
+
+  for (const item of media) {
+    if (!item.data || !item.contentType || typeof item.data !== 'string') {
+      return { error: "Invalid media file format" };
+    }
+
+    if (!config.allowedImageTypes.includes(item.contentType)) {
+      return { error: `Invalid file type. Allowed types: ${config.allowedImageTypes.join(', ')}` };
+    }
+
+    if (!BASE64_REGEX.test(item.data)) {
+      return { error: "Invalid base64 image data" };
+    }
+
+    const buffer = Buffer.from(item.data, 'base64');
+    if (buffer.length > config.maxFileSize) {
+      return { error: `File size too large. Maximum size: ${Math.floor(config.maxFileSize / (1024 * 1024))}MB` };
+    }
+
+    mediaArray.push({
+      data: buffer,
+      contentType: item.contentType,
+      filename: item.filename || undefined,
+    });
+  }
+
+  return { mediaArray };
+};
 
 // @desc    Create a service (provider only)
 // @route   POST /api/services
@@ -8,8 +70,8 @@ import config from "../config/environment.js";
 export const createService = asyncHandler(async (req, res) => {
   const { serviceName, description, price, media } = req.body;
 
-  // Validate required fields
-  if (!serviceName || !price) {
+  // Validate required fields (allow price === 0)
+  if (!serviceName || price === undefined || price === null || price === '') {
     return res.status(400).json({ 
       success: false,
       message: "Service name and price are required" 
@@ -25,85 +87,54 @@ export const createService = asyncHandler(async (req, res) => {
   }
 
   // Validate price
-  if (isNaN(price) || price < 0) {
+  const numericPrice = parseFloat(price);
+  if (Number.isNaN(numericPrice) || numericPrice < 0) {
     return res.status(400).json({ 
       success: false,
-      message: "Price must be a valid positive number" 
+      message: "Price must be a valid non-negative number" 
     });
   }
 
-  // Process and validate media files
-  let mediaArray = [];
-  if (media && Array.isArray(media)) {
-    for (const item of media) {
-      if (!item.data || !item.contentType) {
-        return res.status(400).json({ 
-          success: false,
-          message: "Invalid media file format" 
-        });
-      }
-
-      // Validate content type
-      if (!config.allowedImageTypes.includes(item.contentType)) {
-        return res.status(400).json({ 
-          success: false,
-          message: `Invalid file type. Allowed types: ${config.allowedImageTypes.join(', ')}` 
-        });
-      }
-
-      try {
-        const buffer = Buffer.from(item.data, 'base64');
-        
-        // Check file size (base64 is ~33% larger than original)
-        if (buffer.length > config.maxFileSize) {
-          return res.status(400).json({ 
-            success: false,
-            message: `File size too large. Maximum size: ${Math.floor(config.maxFileSize / (1024 * 1024))}MB` 
-          });
-        }
-
-        mediaArray.push({
-          data: buffer,
-          contentType: item.contentType,
-          filename: item.filename || undefined,
-        });
-      } catch (error) {
-        return res.status(400).json({ 
-          success: false,
-          message: "Invalid base64 image data" 
-        });
-      }
-    }
+  const { mediaArray, error: mediaError } = parseMediaArray(media);
+  if (mediaError) {
+    return res.status(400).json({ success: false, message: mediaError });
   }
 
   const service = await Service.create({
     provider: req.user._id,
     serviceName: serviceName.trim(),
     description: description ? description.trim() : undefined,
-    price: parseFloat(price),
+    price: numericPrice,
     media: mediaArray,
   });
 
   res.status(201).json({
     success: true,
     message: "Service created successfully",
-    data: service
+    data: formatService(service)
   });
 });
 
-// @desc    Get all services or filter by name/provider
+// @desc    Get all services or filter by search/provider/price
 // @route   GET /api/services
 // @access  Public
 export const getServices = asyncHandler(async (req, res) => {
-  const { search, sortBy, order = 'asc', minPrice, maxPrice, page = 1, limit = 10 } = req.query;
+  const { search, provider, sortBy, order = 'asc', minPrice, maxPrice, page = 1, limit = 10 } = req.query;
 
   // Validate pagination parameters
   const pageNum = Math.max(1, parseInt(page) || 1);
   const limitNum = Math.min(50, Math.max(1, parseInt(limit) || 10)); // Max 50 items per page
 
   let filter = {};
+  if (provider) {
+    if (!mongoose.Types.ObjectId.isValid(provider)) {
+      return res.status(400).json({ success: false, message: "Invalid provider ID" });
+    }
+    filter.provider = provider;
+  }
+
   if (search) {
-    const searchTerm = search.trim();
+    const searchTerm = escapeRegex(search.trim());
     if (searchTerm) {
       filter.$or = [
         { serviceName: { $regex: searchTerm, $options: 'i' } },
@@ -113,19 +144,22 @@ export const getServices = asyncHandler(async (req, res) => {
   }
 
   // Validate price filters
-  if (minPrice || maxPrice) {
-    filter.price = {};
-    if (minPrice) {
+  if (minPrice !== undefined || maxPrice !== undefined) {
+    const priceFilter = {};
+    if (minPrice !== undefined && minPrice !== '') {
       const min = parseFloat(minPrice);
-      if (!isNaN(min) && min >= 0) {
-        filter.price.$gte = min;
+      if (!Number.isNaN(min) && min >= 0) {
+        priceFilter.$gte = min;
       }
     }
-    if (maxPrice) {
+    if (maxPrice !== undefined && maxPrice !== '') {
       const max = parseFloat(maxPrice);
-      if (!isNaN(max) && max >= 0) {
-        filter.price.$lte = max;
+      if (!Number.isNaN(max) && max >= 0) {
+        priceFilter.$lte = max;
       }
+    }
+    if (Object.keys(priceFilter).length > 0) {
+      filter.price = priceFilter;
     }
   }
 
@@ -143,7 +177,7 @@ export const getServices = asyncHandler(async (req, res) => {
     .sort(sortOptions)
     .skip(skip)
     .limit(limitNum)
-    .populate('provider', 'name contact');
+    .populate('provider', 'name contact photo');
 
   const total = await Service.countDocuments(filter);
 
@@ -152,7 +186,7 @@ export const getServices = asyncHandler(async (req, res) => {
     total,
     page: pageNum,
     pages: Math.ceil(total / limitNum),
-    services,
+    services: services.map(formatService),
   });
 });
 
@@ -163,19 +197,19 @@ export const updateService = asyncHandler(async (req, res) => {
   const { serviceName, description, price, media } = req.body;
   const serviceId = req.params.id;
 
-  // Validate required fields
-  if (!serviceName || !price) {
+  // Validate required fields (allow price === 0)
+  if (!serviceName || price === undefined || price === null || price === '') {
     return res.status(400).json({ 
       success: false,
       message: "Service name and price are required" 
     });
   }
 
-  // Validate price
-  if (isNaN(price) || price < 0) {
+  const numericPrice = parseFloat(price);
+  if (Number.isNaN(numericPrice) || numericPrice < 0) {
     return res.status(400).json({ 
       success: false,
-      message: "Price must be a valid positive number" 
+      message: "Price must be a valid non-negative number" 
     });
   }
 
@@ -196,66 +230,31 @@ export const updateService = asyncHandler(async (req, res) => {
     });
   }
 
-  // Process and validate media files
-  let mediaArray = [];
-  if (media && Array.isArray(media)) {
-    for (const item of media) {
-      if (!item.data || !item.contentType) {
-        return res.status(400).json({ 
-          success: false,
-          message: "Invalid media file format" 
-        });
-      }
+  const updates = {
+    serviceName: serviceName.trim(),
+    description: description !== undefined ? description.trim() : service.description,
+    price: numericPrice,
+  };
 
-      // Validate content type
-      if (!config.allowedImageTypes.includes(item.contentType)) {
-        return res.status(400).json({ 
-          success: false,
-          message: `Invalid file type. Allowed types: ${config.allowedImageTypes.join(', ')}` 
-        });
-      }
-
-      try {
-        const buffer = Buffer.from(item.data, 'base64');
-        
-        // Check file size
-        if (buffer.length > config.maxFileSize) {
-          return res.status(400).json({ 
-            success: false,
-            message: `File size too large. Maximum size: ${Math.floor(config.maxFileSize / (1024 * 1024))}MB` 
-          });
-        }
-
-        mediaArray.push({
-          data: buffer,
-          contentType: item.contentType,
-          filename: item.filename || undefined,
-        });
-      } catch (error) {
-        return res.status(400).json({ 
-          success: false,
-          message: "Invalid base64 image data" 
-        });
-      }
+  // Only replace media when explicitly supplied (omitting keeps existing images)
+  if (media !== undefined) {
+    const { mediaArray, error: mediaError } = parseMediaArray(media);
+    if (mediaError) {
+      return res.status(400).json({ success: false, message: mediaError });
     }
+    updates.media = mediaArray;
   }
 
-  // Update the service
   const updatedService = await Service.findByIdAndUpdate(
     serviceId,
-    {
-      serviceName: serviceName.trim(),
-      description: description ? description.trim() : undefined,
-      price: parseFloat(price),
-      media: mediaArray,
-    },
+    updates,
     { new: true }
-  ).populate('provider', 'name contact');
+  ).populate('provider', 'name contact photo');
 
   res.json({
     success: true,
     message: "Service updated successfully",
-    data: updatedService
+    data: formatService(updatedService)
   });
 });
 
@@ -282,7 +281,14 @@ export const deleteService = asyncHandler(async (req, res) => {
     });
   }
 
-  // Delete the service
+  // Clean up conversations and messages tied to this service
+  const conversations = await Conversation.find({ serviceId }).select('_id');
+  const conversationIds = conversations.map((c) => c._id);
+  if (conversationIds.length > 0) {
+    await Message.deleteMany({ conversationId: { $in: conversationIds } });
+    await Conversation.deleteMany({ _id: { $in: conversationIds } });
+  }
+
   await Service.findByIdAndDelete(serviceId);
 
   res.json({ 

@@ -1,4 +1,5 @@
 import { io } from 'socket.io-client';
+import { API_BASE_URL } from '../config/api.js';
 
 class SocketService {
   constructor() {
@@ -6,204 +7,164 @@ class SocketService {
     this.isConnected = false;
     this.reconnectAttempts = 0;
     this.maxReconnectAttempts = 5;
-    this.reconnectDelay = 1000; // Start with 1 second
     this.listeners = new Map();
+    this.connectPromise = null;
   }
 
-  // Initialize socket connection
+  // Initialize socket connection (reuses single connection and reads token from localStorage by default)
   connect(token = null) {
-    if (this.socket && this.isConnected) {
-      console.log('Socket already connected');
+    if (this.socket?.connected) {
       return Promise.resolve();
     }
 
-    return new Promise((resolve, reject) => {
-      try {
-        // Configure socket connection
-        const socketOptions = {
-          transports: ['websocket', 'polling'],
-          timeout: 20000,
-          forceNew: true,
-        };
-
-        // Add authentication token if provided
-        if (token) {
-          socketOptions.auth = {
-            token: token
-          };
-        }
-
-        // Create socket connection
-        this.socket = io('http://localhost:5000', socketOptions);
-
-        // Connection event handlers
-        this.socket.on('connect', () => {
-          console.log('Socket connected:', this.socket.id);
-          this.isConnected = true;
-          this.reconnectAttempts = 0;
-          this.reconnectDelay = 1000;
-          resolve();
-        });
-
-        this.socket.on('disconnect', (reason) => {
-          console.log('Socket disconnected:', reason);
-          this.isConnected = false;
-          
-          // Attempt reconnection for certain disconnect reasons
-          if (reason === 'io server disconnect') {
-            // Server initiated disconnect, don't reconnect automatically
-            console.log('Server disconnected the socket');
-          } else {
-            // Client-side disconnect, attempt reconnection
-            this.handleReconnection();
-          }
-        });
-
-        this.socket.on('connect_error', (error) => {
-          console.error('Socket connection error:', error);
-          this.isConnected = false;
-          
-          if (this.reconnectAttempts === 0) {
-            reject(error);
-          }
-          
-          this.handleReconnection();
-        });
-
-        this.socket.on('error', (error) => {
-          console.error('Socket error:', error);
-        });
-
-        // Set connection timeout
-        setTimeout(() => {
-          if (!this.isConnected) {
-            reject(new Error('Socket connection timeout'));
-          }
-        }, 10000);
-
-      } catch (error) {
-        console.error('Failed to create socket connection:', error);
-        reject(error);
-      }
-    });
-  }
-
-  // Handle reconnection with exponential backoff
-  handleReconnection() {
-    if (this.reconnectAttempts >= this.maxReconnectAttempts) {
-      console.error('Max reconnection attempts reached');
-      return;
+    if (this.connectPromise) {
+      return this.connectPromise;
     }
 
-    this.reconnectAttempts++;
-    const delay = Math.min(this.reconnectDelay * Math.pow(2, this.reconnectAttempts - 1), 30000);
-    
-    console.log(`Attempting to reconnect in ${delay}ms (attempt ${this.reconnectAttempts}/${this.maxReconnectAttempts})`);
-    
-    setTimeout(() => {
-      if (!this.isConnected && this.socket) {
-        this.socket.connect();
+    const authToken = token || localStorage.getItem('token');
+    if (!authToken) {
+      return Promise.reject(new Error('No authentication token available'));
+    }
+
+    this.connectPromise = new Promise((resolve, reject) => {
+      let settled = false;
+      const settle = (fn, value) => {
+        if (settled) return;
+        settled = true;
+        this.connectPromise = null;
+        fn(value);
+      };
+
+      const socket = io(API_BASE_URL, {
+        auth: { token: authToken },
+        transports: ['websocket', 'polling'],
+        timeout: 10000,
+        reconnection: true,
+        reconnectionAttempts: this.maxReconnectAttempts,
+        reconnectionDelay: 1000,
+        reconnectionDelayMax: 30000,
+      });
+
+      this.socket = socket;
+
+      // Re-attach any listeners registered before connect() was called
+      for (const [event, callbacks] of this.listeners.entries()) {
+        for (const callback of callbacks) {
+          socket.on(event, callback);
+        }
       }
-    }, delay);
+
+      socket.on('connect', () => {
+        this.isConnected = true;
+        this.reconnectAttempts = 0;
+        settle(resolve);
+      });
+
+      socket.on('disconnect', () => {
+        this.isConnected = false;
+      });
+
+      socket.on('connect_error', (error) => {
+        this.isConnected = false;
+        this.reconnectAttempts += 1;
+        settle(reject, error);
+      });
+
+      socket.on('error', (error) => {
+        console.error('Socket error:', error);
+      });
+    });
+
+    return this.connectPromise;
   }
 
-  // Disconnect socket
+  // Disconnect socket and clear connection state
   disconnect() {
     if (this.socket) {
-      console.log('Disconnecting socket');
       this.socket.disconnect();
       this.socket = null;
-      this.isConnected = false;
-      this.reconnectAttempts = 0;
     }
+    this.isConnected = false;
+    this.reconnectAttempts = 0;
+    this.connectPromise = null;
   }
 
   // Join a conversation room
   joinConversation(conversationId) {
-    if (this.socket && this.isConnected) {
-      console.log('Joining conversation:', conversationId);
+    if (this.socket?.connected) {
       this.socket.emit('join_conversation', { conversationId });
-    } else {
-      console.warn('Socket not connected, cannot join conversation');
     }
   }
 
   // Leave a conversation room
   leaveConversation(conversationId) {
-    if (this.socket && this.isConnected) {
-      console.log('Leaving conversation:', conversationId);
+    if (this.socket?.connected) {
       this.socket.emit('leave_conversation', { conversationId });
     }
   }
 
-  // Send a message
+  // Send a message and resolve when the server acknowledges persistence
   sendMessage(messageData) {
     return new Promise((resolve, reject) => {
-      if (!this.socket || !this.isConnected) {
+      if (!this.socket?.connected) {
         reject(new Error('Socket not connected'));
         return;
       }
 
-      console.log('Sending message:', messageData);
-      
+      const timeoutId = setTimeout(() => {
+        reject(new Error('Message send timed out'));
+      }, 10000);
+
       this.socket.emit('send_message', messageData, (response) => {
-        if (response.success) {
+        clearTimeout(timeoutId);
+        if (response?.success) {
           resolve(response.message);
         } else {
-          reject(new Error(response.error || 'Failed to send message'));
+          reject(new Error(response?.error || 'Failed to send message'));
         }
       });
     });
   }
 
-  // Send typing indicator
+  // Send typing indicator matching backend events
   sendTyping(conversationId, isTyping) {
-    if (this.socket && this.isConnected) {
-      this.socket.emit('typing', {
-        conversationId,
-        isTyping
-      });
+    if (this.socket?.connected) {
+      this.socket.emit(isTyping ? 'typing_start' : 'typing_stop', { conversationId });
     }
   }
 
-  // Generic event listener
+  // Queue-safe event listener registration
   on(event, callback) {
-    if (this.socket) {
-      this.socket.on(event, callback);
-      
-      // Store listener for cleanup
-      if (!this.listeners.has(event)) {
-        this.listeners.set(event, []);
-      }
-      this.listeners.get(event).push(callback);
+    if (!this.listeners.has(event)) {
+      this.listeners.set(event, []);
+    }
+    const callbacks = this.listeners.get(event);
+    if (!callbacks.includes(callback)) {
+      callbacks.push(callback);
+      this.socket?.on(event, callback);
     }
   }
 
   // Remove event listener
   off(event, callback) {
-    if (this.socket) {
-      this.socket.off(event, callback);
-      
-      // Remove from stored listeners
-      if (this.listeners.has(event)) {
-        const callbacks = this.listeners.get(event);
-        const index = callbacks.indexOf(callback);
-        if (index > -1) {
-          callbacks.splice(index, 1);
-        }
-      }
+    this.socket?.off(event, callback);
+    const callbacks = this.listeners.get(event);
+    if (!callbacks) return;
+    const index = callbacks.indexOf(callback);
+    if (index > -1) {
+      callbacks.splice(index, 1);
+    }
+    if (callbacks.length === 0) {
+      this.listeners.delete(event);
     }
   }
 
   // Remove all listeners for an event
   removeAllListeners(event) {
-    if (this.socket) {
-      this.socket.removeAllListeners(event);
-      this.listeners.delete(event);
-    }
+    this.socket?.removeAllListeners(event);
+    this.listeners.delete(event);
   }
 
-  // Get connection status
   getConnectionStatus() {
     return {
       isConnected: this.isConnected,
@@ -212,13 +173,11 @@ class SocketService {
     };
   }
 
-  // Check if socket is connected
   isSocketConnected() {
-    return this.isConnected && this.socket && this.socket.connected;
+    return Boolean(this.socket?.connected);
   }
 }
 
-// Create singleton instance
 const socketService = new SocketService();
 
 export default socketService;

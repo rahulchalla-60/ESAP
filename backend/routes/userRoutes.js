@@ -9,8 +9,7 @@ const router = express.Router();
 router.post("/register", validateUserRegistration, registerUser);
 router.post("/login", validateUserLogin, loginUser);
 router.post("/logout", (req, res) => {
-  // If using cookies: res.clearCookie('token');
-  res.json({ message: "Logged out successfully. Please remove the token on the client." });
+  res.json({ success: true, message: "Logged out successfully. Please remove the token on the client." });
 });
 // ✅ Protected route: Get user profile (with photo as base64)
 router.get("/profile", protect, (req, res) => {

@@ -9,8 +9,7 @@ export const handleValidationErrors = (req, res, next) => {
   if (!errors.isEmpty()) {
     const errorMessages = errors.array().map(error => ({
       field: error.path,
-      message: error.msg,
-      value: error.value
+      message: error.msg
     }));
     
     return res.status(400).json({
@@ -40,9 +39,10 @@ export const validateUserRegistration = [
     .custom((value) => {
       // Check if it's a valid email or phone number (more flexible)
       const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-      const phoneRegex = /^[\+]?[\d\s\-\(\)]{3,20}$/;
+      const digitsOnly = value.replace(/[\s\-\(\)]/g, '');
+      const phoneRegex = /^\+?\d{7,15}$/;
       
-      if (!emailRegex.test(value) && !phoneRegex.test(value.replace(/[\s\-\(\)]/g, ''))) {
+      if (!emailRegex.test(value) && !phoneRegex.test(digitsOnly)) {
         throw new Error('Contact must be a valid email address or phone number');
       }
       return true;
@@ -98,9 +98,7 @@ export const validateServiceCreation = [
   body('serviceName')
     .trim()
     .isLength({ min: 2, max: 100 })
-    .withMessage('Service name must be between 2 and 100 characters')
-    .matches(/^[a-zA-Z0-9\s\-_&]+$/)
-    .withMessage('Service name can only contain letters, numbers, spaces, hyphens, underscores, and ampersands'),
+    .withMessage('Service name must be between 2 and 100 characters'),
   
   body('description')
     .optional()
@@ -118,6 +116,11 @@ export const validateServiceCreation = [
     .optional()
     .isArray()
     .withMessage('Media must be an array'),
+  
+  body('media.*.data')
+    .optional()
+    .isString()
+    .withMessage('Each media file data must be a base64 string'),
   
   body('media.*.contentType')
     .optional()
@@ -135,9 +138,7 @@ export const validateServiceUpdate = [
     .optional()
     .trim()
     .isLength({ min: 2, max: 100 })
-    .withMessage('Service name must be between 2 and 100 characters')
-    .matches(/^[a-zA-Z0-9\s\-_&]+$/)
-    .withMessage('Service name can only contain letters, numbers, spaces, hyphens, underscores, and ampersands'),
+    .withMessage('Service name must be between 2 and 100 characters'),
   
   body('description')
     .optional()
@@ -156,6 +157,11 @@ export const validateServiceUpdate = [
     .optional()
     .isArray()
     .withMessage('Media must be an array'),
+  
+  body('media.*.data')
+    .optional()
+    .isString()
+    .withMessage('Each media file data must be a base64 string'),
   
   body('media.*.contentType')
     .optional()

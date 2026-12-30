@@ -66,7 +66,6 @@ const conversationSchema = new mongoose.Schema({
 conversationSchema.index({ "participants.userId": 1 });
 conversationSchema.index({ serviceId: 1 });
 conversationSchema.index({ updatedAt: -1 });
-conversationSchema.index({ "participants.userId": 1, serviceId: 1 }, { unique: true });
 
 // Update the updatedAt field before saving
 conversationSchema.pre("save", function (next) {
@@ -135,12 +134,16 @@ conversationSchema.methods.isParticipant = function (userId) {
 };
 
 // Static method to find conversation between user and provider for a service
-conversationSchema.statics.findByUserAndService = function (userId, serviceId) {
-  return this.findOne({
-    "participants.userId": userId,
-    serviceId: serviceId,
-    isActive: true
-  }).populate("participants.userId", "name contact role photo")
+conversationSchema.statics.findByUserAndService = function (userId, serviceId, providerId = null, includeInactive = false) {
+  const query = {
+    serviceId,
+    "participants.userId": providerId ? { $all: [userId, providerId] } : userId,
+  };
+  if (!includeInactive) {
+    query.isActive = true;
+  }
+  return this.findOne(query)
+    .populate("participants.userId", "name contact role photo")
     .populate("serviceId", "serviceName provider")
     .populate("lastMessage.senderId", "name");
 };
